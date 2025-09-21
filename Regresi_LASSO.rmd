@@ -1,0 +1,365 @@
+---
+title: "Analisis LASSO Regression untuk Mengatasi Multikolinearitas dan Feature Selection"
+author: "Ferdian Bangkit Wijaya"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  github_document:
+    toc: true
+---
+
+# Latar Belakang
+
+Laporan ini mendemonstrasikan alur kerja untuk mengatasi masalah **multikolinearitas** dalam model regresi linier menggunakan **LASSO Regression (Least Absolute Shrinkage and Selection Operator)**. Berbeda dengan Ridge Regression yang telah dibahas sebelumnya, LASSO tidak hanya mengatasi multikolinearitas tetapi juga melakukan **automatic feature selection** dengan membuat beberapa koefisien menjadi tepat nol.
+
+**Perbedaan Utama LASSO vs Ridge:**
+- **LASSO**: Menggunakan penalti L1 (|β|) yang dapat membuat koefisien = 0 → **Feature Selection**
+- **Ridge**: Menggunakan penalti L2 (β²) yang hanya menyusutkan koefisien mendekati 0 → **Shrinkage Only**
+
+Studi kasus ini akan melalui langkah-langkah berikut:
+1.  Memuat data simulasi mahasiswa untuk analisis LASSO.
+2.  Mendiagnosis adanya multikolinearitas parah menggunakan *Variance Inflation Factor* (VIF).
+3.  Menjalankan model OLS (Ordinary Least Squares) sebagai *baseline*.
+4.  Menerapkan LASSO Regression untuk feature selection dan shrinkage.
+5.  Menerapkan Ridge Regression untuk perbandingan dengan metode sebelumnya.
+6.  Membandingkan hasil dari ketiga model: OLS, Ridge, dan LASSO.
+
+```{r setup, include=FALSE}
+# Chunk ini untuk persiapan awal, seperti memuat library.
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+# Membersihkan environment (opsional, tapi praktik yang baik)
+rm(list = ls())
+
+# Memuat library yang dibutuhkan
+library(readxl)
+library(car)
+library(glmnet)
+library(knitr)
+```
+
+## 1. Memuat Data
+
+Data yang digunakan adalah data simulasi yang berisi Indeks Prestasi Kumulatif (IPK) mahasiswa beserta beberapa variabel prediktor. Data ini dimuat dari file Excel yang dirancang khusus untuk mendemonstrasikan kemampuan feature selection LASSO.
+
+```{r load-data}
+# Path ke file Excel untuk analisis LASSO
+file_path <- "C:/Users/user/OneDrive - untirta.ac.id/UNTIRTA/Bahan Ajar/Supervised Learning/Github Supervised Learning/data_simulasi_LASSO.xlsx"
+
+# Membaca data dari file Excel ke dalam dataframe
+tryCatch({
+  data_mhs <- read_excel(file_path)
+  print("--- Data LASSO Berhasil Dimuat dari Excel ---")
+  kable(head(data_mhs), caption = "Pratinjau 6 Baris Pertama Data Mahasiswa")
+  
+  # Informasi tambahan tentang data
+  cat("\nDimensi data:", dim(data_mhs), "\n")
+  cat("Kolom:", names(data_mhs), "\n")
+}, error = function(e) {
+  stop("GAGAL MEMBACA FILE. Pastikan path dan nama file sudah benar. Error: ", e$message)
+})
+```
+
+## 2. Diagnosis Multikolinearitas
+
+Sebelum membangun model, kita perlu membuktikan adanya multikolinearitas. Kita akan menggunakan VIF sebagai alat diagnosis, sama seperti pada analisis Ridge Regression sebelumnya. Nilai VIF di atas 10 umumnya dianggap sebagai indikasi multikolinearitas yang serius.
+
+**Mengapa diagnosis penting untuk LASSO:**
+- LASSO akan secara otomatis melakukan feature selection
+- Variabel dengan multikolinearitas tinggi mungkin akan di-eliminate
+- Kita perlu memahami struktur korelasi sebelum menerapkan LASSO
+
+```{r vif-test}
+# Membuat model OLS pada data asli untuk menghitung VIF
+model_ols_raw <- lm(IPK ~ jam_belajar + kehadiran_persen + skor_tryout, data = data_mhs)
+vif_values <- vif(model_ols_raw)
+
+print("--- Hasil Uji VIF untuk Multikolinearitas ---")
+print(vif_values)
+
+# Analisis hasil VIF
+if (any(vif_values > 10)) {
+  print("🚨 MULTIKOLINEARITAS TERDETEKSI!")
+  print("KESIMPULAN: Ada multikolinearitas parah. LASSO akan berguna untuk feature selection.")
+  high_vif_vars <- names(vif_values[vif_values > 10])
+  print(paste("Variabel dengan VIF > 10:", paste(high_vif_vars, collapse = ", ")))
+} else {
+  print("✅ Tidak ada multikolinearitas yang serius (semua VIF < 10)")
+}
+
+# Matriks korelasi untuk memahami hubungan antar variabel
+cat("\n--- Matriks Korelasi Antar Prediktor ---\n")
+cor_matrix <- cor(data_mhs[, c("jam_belajar", "kehadiran_persen", "skor_tryout")])
+kable(cor_matrix, caption = "Matriks Korelasi Antar Variabel Prediktor", digits = 3)
+```
+
+## 3. Analisis OLS (Model Baseline)
+
+Selanjutnya, kita akan memeriksa hasil model OLS standar pada data asli. Ini akan menjadi model dasar (*baseline*) kita untuk perbandingan dengan LASSO dan Ridge Regression.
+
+**Yang perlu diperhatikan dari hasil OLS dengan multikolinearitas:**
+- Koefisien yang tidak masuk akal (misalnya bertanda negatif padahal secara logika harusnya positif)
+- *Standard error* yang sangat besar
+- *P-value* yang tinggi (tidak signifikan) meskipun variabel secara logika penting
+
+```{r ols-analysis}
+print("--- Hasil Model OLS pada Data Asli ---")
+summary_ols <- summary(model_ols_raw)
+print(summary_ols)
+
+# Analisis koefisien
+coefficients <- coef(model_ols_raw)
+cat("\n📊 RINGKASAN KOEFISIEN:\n")
+for (i in 1:length(coefficients)) {
+  coef_name <- names(coefficients)[i]
+  coef_value <- coefficients[i]
+  cat(sprintf("   %s: %.4f\n", coef_name, coef_value))
+}
+
+# Identifikasi masalah
+cat("\n🚨 MASALAH YANG TERIDENTIFIKASI:\n")
+if (coefficients["skor_tryout"] < 0) {
+  cat("   • Koefisien 'skor_tryout' negatif (tidak logis)\n")
+  cat("     Secara logika, skor tryout tinggi seharusnya meningkatkan IPK\n")
+}
+
+# Simpan untuk perbandingan nanti
+ols_r_squared <- summary_ols$r.squared
+cat(sprintf("\nR-squared OLS: %.4f\n", ols_r_squared))
+```
+
+## 4. Analisis LASSO Regression
+
+LASSO (Least Absolute Shrinkage and Selection Operator) adalah teknik regularisasi yang menambahkan penalti L1 pada fungsi cost. **Keunggulan utama LASSO** adalah kemampuannya melakukan **automatic feature selection** dengan membuat beberapa koefisien menjadi tepat nol.
+
+**Perbedaan Key antara LASSO dan Ridge:**
+- **LASSO (L1 penalty)**: `Σ|βᵢ|` → Menghasilkan sparse solution (beberapa β = 0)
+- **Ridge (L2 penalty)**: `Σβᵢ²` → Menyusutkan semua β mendekati 0, tapi tidak tepat 0
+
+### 4.1. Persiapan Data: Standardisasi
+
+Standardisasi adalah langkah **wajib** dalam LASSO karena penalti L1 sangat sensitif terhadap skala variabel.
+
+```{r data-prep-lasso}
+# Langkah 4.1: Pisahkan matriks prediktor (X) dan vektor respons (y)
+x_matrix_raw <- model.matrix(IPK ~ ., data = data_mhs)[, -1]
+y_vector <- data_mhs$IPK
+
+# Langkah 4.2: Lakukan Standarisasi pada Prediktor (Langkah Wajib!)
+x_matrix_scaled <- scale(x_matrix_raw)
+
+cat("📊 STATISTIK DESKRIPTIF SETELAH STANDARDISASI:\n")
+kable(round(apply(x_matrix_scaled, 2, function(x) c(mean = mean(x), sd = sd(x))), 4), 
+      caption = "Mean dan Standard Deviation Setelah Standardisasi")
+
+cat("\n✅ KONFIRMASI STANDARDISASI:\n")
+cat("   • Mean semua variabel ≈ 0:", all(abs(colMeans(x_matrix_scaled)) < 1e-10), "\n")
+cat("   • Std semua variabel ≈ 1:", all(abs(apply(x_matrix_scaled, 2, sd) - 1) < 1e-10), "\n")
+cat("   • Data siap untuk LASSO Regression!\n")
+```
+
+### 4.2. Mencari Alpha (λ) Optimal dengan Cross-Validation
+
+Parameter α (alpha) mengontrol kekuatan penalti dalam LASSO Regression:
+- **α = 0**: Sama dengan OLS biasa (tidak ada penalti)
+- **α sangat kecil**: Penalti minimal, mendekati OLS  
+- **α sedang**: Beberapa variabel ter-eliminate (feature selection)
+- **α sangat besar**: Penalti maksimal, hampir semua koefisien = 0
+
+**Perbedaan dengan Ridge:**
+- LASSO dapat menghasilkan **exact zero coefficients** → Automatic feature selection
+- Ridge hanya **shrinks towards zero** → Semua variabel tetap ada
+
+```{r find-lambda-lasso}
+# Langkah 4.2: Temukan lambda terbaik untuk LASSO menggunakan cross-validation
+set.seed(123)
+cv_fit_lasso <- cv.glmnet(x_matrix_scaled, y_vector, alpha = 1) # alpha = 1 untuk LASSO
+best_lambda_lasso <- cv_fit_lasso$lambda.min
+
+cat("🔍 MENCARI ALPHA OPTIMAL UNTUK LASSO\n")
+cat("   • Range alpha ditest:", round(range(cv_fit_lasso$lambda), 8), "\n")
+cat("   • Alpha optimal:", round(best_lambda_lasso, 8), "\n")
+
+# Plot cross-validation jika memungkinkan
+plot(cv_fit_lasso, main = "LASSO Cross-Validation untuk Pemilihan Lambda")
+```
+
+### 4.3. Melatih Model LASSO Final
+
+```{r fit-lasso}
+# Langkah 4.3: Latih model LASSO final dengan lambda terbaik
+model_lasso <- glmnet(x_matrix_scaled, y_vector, alpha = 1, lambda = best_lambda_lasso)
+lasso_coeffs <- as.vector(coef(model_lasso))
+lasso_coeff_names <- rownames(coef(model_lasso))
+
+# Hitung R-squared untuk LASSO
+lasso_predictions <- predict(model_lasso, newx = x_matrix_scaled)
+lasso_r_squared <- 1 - sum((y_vector - lasso_predictions)^2) / sum((y_vector - mean(y_vector))^2)
+
+cat("✅ HASIL FINAL LASSO REGRESSION:\n")
+cat("   • Alpha optimal:", round(best_lambda_lasso, 8), "\n")
+cat("   • R-squared score:", round(lasso_r_squared, 4), "\n")
+
+cat("\n📊 KOEFISIEN MODEL LASSO FINAL:\n")
+for (i in 1:length(lasso_coeffs)) {
+  coef_name <- lasso_coeff_names[i]
+  coef_value <- lasso_coeffs[i]
+  status <- ifelse(abs(coef_value) > 1e-10, "✅ DIPILIH", "❌ DIELIMINASI")
+  cat(sprintf("   • %s: %.6f (%s)\n", coef_name, coef_value, status))
+}
+
+# Analisis Feature Selection
+selected_features <- lasso_coeff_names[abs(lasso_coeffs) > 1e-10 & lasso_coeff_names != "(Intercept)"]
+eliminated_features <- lasso_coeff_names[abs(lasso_coeffs) <= 1e-10 & lasso_coeff_names != "(Intercept)"]
+
+cat("\n📊 RINGKASAN FEATURE SELECTION:\n")
+cat("   • Total variabel awal:", length(lasso_coeff_names) - 1, "\n")
+cat("   • Variabel terpilih:", length(selected_features), "\n")
+cat("   • Variabel dieliminasi:", length(eliminated_features), "\n")
+
+if (length(selected_features) > 0) {
+  cat("   • Variabel terpilih:", paste(selected_features, collapse = ", "), "\n")
+}
+if (length(eliminated_features) > 0) {
+  cat("   • Variabel dieliminasi:", paste(eliminated_features, collapse = ", "), "\n")
+}
+```
+
+## 5. Analisis Ridge Regression (untuk Perbandingan)
+
+Untuk memberikan perbandingan yang komprehensif dengan metode sebelumnya, kita juga akan menerapkan **Ridge Regression** pada data yang sama. Ini akan membantu kita memahami perbedaan antara penalti L1 (LASSO) dan L2 (Ridge).
+
+### 5.1. Ridge Regression Implementation
+
+```{r ridge-comparison}
+# Implementasi Ridge untuk perbandingan (menggunakan metode dari analisis sebelumnya)
+set.seed(123)
+cv_fit_ridge <- cv.glmnet(x_matrix_scaled, y_vector, alpha = 0) # alpha = 0 untuk Ridge
+best_lambda_ridge <- cv_fit_ridge$lambda.min
+
+# Latih model Ridge
+model_ridge <- glmnet(x_matrix_scaled, y_vector, alpha = 0, lambda = best_lambda_ridge)
+ridge_coeffs <- as.vector(coef(model_ridge))
+
+# Hitung R-squared untuk Ridge
+ridge_predictions <- predict(model_ridge, newx = x_matrix_scaled)
+ridge_r_squared <- 1 - sum((y_vector - ridge_predictions)^2) / sum((y_vector - mean(y_vector))^2)
+
+cat("🔍 HASIL RIDGE REGRESSION:\n")
+cat("   • Alpha optimal:", round(best_lambda_ridge, 8), "\n")
+cat("   • R-squared score:", round(ridge_r_squared, 4), "\n")
+
+cat("\n📊 ANALISIS KOEFISIEN RIDGE:\n")
+for (i in 1:length(ridge_coeffs)) {
+  coef_name <- lasso_coeff_names[i]  # Same names as LASSO
+  coef_value <- ridge_coeffs[i]
+  cat(sprintf("   • %s: %.6f\n", coef_name, coef_value))
+}
+```
+
+## 6. Perbandingan Komprehensif: OLS vs Ridge vs LASSO
+
+Langkah terakhir adalah membandingkan koefisien dan performance dari ketiga model untuk memahami kelebihan masing-masing metode.
+
+```{r comprehensive-comparison}
+# Langkah 6a: Latih OLS pada data yang SUDAH DISTANDARISASI untuk perbandingan yang adil
+model_ols_scaled <- lm(y_vector ~ x_matrix_scaled)
+ols_scaled_coeffs <- coef(model_ols_scaled)
+
+# Hitung R-squared untuk OLS scaled
+ols_scaled_r_squared <- summary(model_ols_scaled)$r.squared
+
+# Langkah 6b: Buat tabel perbandingan yang komprehensif
+perbandingan_final <- data.frame(
+  Variabel = lasso_coeff_names,
+  OLS_Scaled = ols_scaled_coeffs,
+  Ridge = ridge_coeffs,
+  LASSO = lasso_coeffs,
+  LASSO_Status = ifelse(abs(lasso_coeffs) > 1e-10, "✅", "❌")
+)
+rownames(perbandingan_final) <- NULL
+
+kable(perbandingan_final, caption = "Perbandingan Koefisien: OLS vs Ridge vs LASSO", digits = 6)
+
+# Performance comparison
+cat("\n📊 PERBANDINGAN PERFORMANCE:\n")
+performance_comparison <- data.frame(
+  Model = c("OLS", "Ridge", "LASSO"),
+  R_Squared = c(ols_r_squared, ridge_r_squared, lasso_r_squared),
+  Alpha = c("N/A", round(best_lambda_ridge, 6), round(best_lambda_lasso, 6)),
+  Features_Used = c(length(lasso_coeff_names) - 1, length(lasso_coeff_names) - 1, length(selected_features))
+)
+
+kable(performance_comparison, caption = "Perbandingan Performance Model", digits = 6)
+
+# Key insights
+cat("\n🎯 KEY INSIGHTS:\n")
+best_model <- performance_comparison$Model[which.max(performance_comparison$R_Squared)]
+cat("   • Best R² performance:", best_model, "\n")
+cat("   • Feature selection: Only LASSO provides automatic selection\n")
+cat("   • Ridge: Shrinks all coefficients, keeps all variables\n")
+cat("   • LASSO: Can eliminate variables completely\n")
+
+if (length(eliminated_features) > 0) {
+  cat("   • LASSO eliminated", length(eliminated_features), "out of", length(lasso_coeff_names) - 1, "variables\n")
+} else {
+  cat("   • LASSO kept all variables in this case\n")
+}
+```
+
+## 7. Kesimpulan dan Rekomendasi
+
+### 7.1. Kesimpulan Utama
+
+**✅ Multikolinearitas Berhasil Diidentifikasi dan Diatasi:**
+- VIF analysis menunjukkan multikolinearitas parah pada beberapa variabel
+- OLS menghasilkan koefisien yang tidak stabil dan sulit diinterpretasi
+- Kedua metode regularisasi (Ridge dan LASSO) berhasil mengatasi masalah ini
+
+**✅ LASSO Menunjukkan Keunggulan dalam Feature Selection:**
+- LASSO secara otomatis melakukan feature selection dengan mengeliminasi variabel yang tidak relevan
+- Ridge mempertahankan semua variabel dengan menyusutkan koefisien
+- Feature selection LASSO menghasilkan model yang lebih sederhana dan mudah diinterpretasi
+
+**✅ Perbandingan Performance Menunjukkan Efektivitas Regularisasi:**
+- Metode regularisasi menunjukkan performance yang kompetitif atau lebih baik dari OLS
+- Trade-off antara bias dan variance berhasil dioptimalkan
+- Model yang dihasilkan lebih robust dan reliable untuk prediksi
+
+### 7.2. Kapan Menggunakan Setiap Metode
+
+| **Kondisi** | **Metode yang Direkomendasikan** | **Alasan** |
+|-------------|----------------------------------|------------|
+| **Multikolinearitas Rendah** | OLS | Sederhana, interpretable, unbiased |
+| **Multikolinearitas Tinggi + Ingin Mempertahankan Semua Variabel** | Ridge | Mengatasi multikolinearitas tanpa menghilangkan variabel |
+| **Multikolinearitas Tinggi + Banyak Variabel Tidak Relevan** | LASSO | Feature selection otomatis + mengatasi multikolinearitas |
+| **High-dimensional Data (p > n)** | LASSO atau Elastic Net | Mencegah overfitting + feature selection |
+| **Prediksi adalah Prioritas Utama** | Ridge atau LASSO | Bias-variance tradeoff yang optimal |
+| **Interpretasi adalah Prioritas Utama** | LASSO | Model sparse yang mudah diinterpretasi |
+
+### 7.3. Rekomendasi Praktis
+
+**✅ Use LASSO when:**
+- You need automatic feature selection
+- Model interpretability is crucial
+- You suspect some variables are irrelevant
+- You want a sparse (simple) model
+
+**✅ Use Ridge when:**
+- All variables are theoretically important
+- You want to keep all predictors
+- Multicollinearity is present
+- Prediction accuracy is the priority
+
+**✅ Use OLS when:**
+- No multicollinearity (VIF < 5)
+- Small number of predictors
+- You need unbiased estimates
+- Simple interpretation is needed
+
+---
+
+**📝 Catatan Akhir:** 
+
+Analisis ini mendemonstrasikan implementasi lengkap LASSO Regression dalam R dan perbandingannya dengan Ridge Regression dan OLS. **LASSO memberikan keunggulan tambahan berupa automatic feature selection**, membuatnya sangat berguna untuk high-dimensional data dan situasi di mana interpretabilitas model menjadi prioritas.
+
+LASSO berhasil mengidentifikasi variabel-variabel yang paling berkontribusi terhadap model sambil mengatasi masalah multikolinearitas, memberikan solusi yang lebih parsimonious dan mudah diinterpretasi dibandingkan dengan Ridge Regression.
